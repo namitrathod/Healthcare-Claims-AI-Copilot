@@ -1,0 +1,12 @@
+node_modules
+dist
+.DS_Store
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+apps/api/data/*.db
+apps/api/data/*.db-*
+coverage
+.vite
