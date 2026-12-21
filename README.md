@@ -20,7 +20,7 @@ npm run dev
 
 Open http://localhost:5173. The API is http://localhost:8787.
 
-Sign in as Maya Chen on Northstar Health Plan or Priya Shah on Lakeside TPA. Open a claim and choose **Review this claim**. If the recommendation needs an action, confirm or reject it in the panel. Denials can be confirmed only by the supervisor (Jordan Hale or Alex Ruiz).
+Sign in as Maya Chen on Northstar Health Plan or Priya Shah on Lakeside TPA. Open a claim and choose **Review this claim**. The panel shows one proposal. Confirm or reject it there. A denial can be confirmed only by the supervisor, Jordan Hale or Alex Ruiz.
 
 ```bash
 npm run eval
@@ -30,6 +30,95 @@ EVAL_JUDGE=1 npm run eval
 ```
 
 `llama3.1:8b` can replace the chat model with `OLLAMA_CHAT_MODEL=llama3.1:8b`.
+
+## How a review works
+
+Pressing **Review this claim** does not change the claim. The workflow gathers evidence, locks an action with the rules, asks Ollama to explain that action, and saves a proposal. A person decides whether the proposal becomes the claim status.
+
+Most of the path is ordinary code. Ollama is called for the explanation, and a second time only when that explanation does not end with the locked action.
+
+```mermaid
+flowchart TD
+  start["Person clicks Review this claim"] --> planner["Planner<br/>code writes the checklist"]
+  planner --> investigator["Investigator<br/>code reads the claim and runs the rules"]
+  investigator --> lock["Rules lock one action<br/>approve, pend, deny, or request information"]
+  lock --> retriever["Retriever<br/>code searches this company's manual"]
+  retriever --> cutoff{"Best passage scores at least 0.60?"}
+  cutoff -->|Yes| writer["Writer<br/>one Ollama call"]
+  cutoff -->|No| miss["Warning: no passage to cite"]
+  miss --> writer
+  writer --> gate{"Does the last line match the locked action?"}
+  gate -->|Yes| eval["Eval<br/>code keeps the explanation"]
+  gate -->|No| reflector["Reflector<br/>one Ollama rewrite, no tools"]
+  reflector --> eval
+  eval --> proposal["Proposal is saved<br/>claim status stays the same"]
+  proposal --> person{"What does the person do?"}
+  person -->|Confirm approve, pend, or request information| updated["Claim status changes"]
+  person -->|Confirm a denial| supervisor{"Signed in as the supervisor?"}
+  supervisor -->|Yes| denied["Claim status becomes denied"]
+  supervisor -->|No| blocked["The page shows an error<br/>status stays the same"]
+  person -->|Reject| stays["Proposal is dropped<br/>status stays the same"]
+```
+
+The same path, split by who is allowed to act:
+
+```mermaid
+flowchart LR
+  subgraph codeFlow ["Code"]
+    direction TB
+    p["Planner"]
+    i["Investigator and rules"]
+    r["Retriever"]
+    g["Gate and eval"]
+    p --> i --> r --> g
+  end
+  subgraph modelFlow ["Ollama qwen2.5:7b"]
+    direction TB
+    w["Writer explains the locked action"]
+    f["Reflector rewrites only on a miss"]
+    w -.-> f
+  end
+  subgraph peopleFlow ["A person"]
+    direction TB
+    human["Confirm or reject the proposal"]
+  end
+  r --> w
+  w --> g
+  f --> g
+  g --> human
+```
+
+### Step by step
+
+1. **Planner.** Code only. It records the checklist for this review: read the claim, run the rules, check duplicates and prior authorization, then search the manual. It does not call Ollama.
+
+2. **Investigator.** Code calls four read tools, in this order: `get_claim`, `validate_claim`, `check_duplicates`, and `check_prior_auth`. The rules in `apps/api/src/domain/rules.ts` return one action and a short reason. That action is now locked. The claim note is carried as untrusted text. A sentence in the note cannot change the action.
+
+3. **Retriever.** Code builds a search from the prompt, the procedure codes, the diagnosis codes, and the rule findings. `nomic-embed-text` ranks this company's passages. The search keeps at most 4 passages, and only when the best one scores at least 0.60. A weaker search is a miss: the writer is told there is no passage to cite, and the page shows a warning. Another company's manual is never loaded.
+
+4. **Writer.** This is the first Ollama call. The model is `qwen2.5:7b` through LangChain `ChatOllama`, inside a LangGraph node. It is given the locked action and the evidence. It writes a short explanation and must end with `RECOMMENDATION:` plus that same action. It may call a read tool only when a fact is missing. It cannot set the claim status.
+
+5. **Gate.** Code reads the last line. When it matches the locked action, the draft goes straight to eval. When it does not match, the page shows a warning and the reflector runs once.
+
+6. **Reflector.** A second Ollama call, with no tools. It rewrites the draft so the last line is the locked action. If the rewrite still misses, eval keeps the rules summary and the proposal still uses the rules.
+
+7. **Eval.** Code checks the draft again. It also warns when the explanation talks about prior authorization and the rules did not. The explanation is saved on the trace. The claim status is still unchanged.
+
+8. **Proposal.** `proposeAction` stores one pending action for this claim and closes any older pending proposal. The queue status stays `received` until a person confirms.
+
+9. **A person.** Confirm on approve, pend, or request information updates the status. Confirm on a denial updates the status only for Jordan Hale or Alex Ruiz. An adjuster who confirms a denial sees an error and the claim stays as it is. Reject drops the proposal and leaves the status unchanged.
+
+### What the writer is allowed to use
+
+| Tool | Who calls it | What it returns |
+| --- | --- | --- |
+| `get_claim` | Investigator, and the writer only if a fact is missing | Member, provider, codes, dates, and the untrusted note |
+| `validate_claim` | Investigator | The locked action and the rule findings |
+| `check_duplicates` | Investigator | Other claim numbers for the same member, provider, day, and procedure |
+| `check_prior_auth` | Investigator | Authorization numbers on file for the billed procedures |
+| `retrieve_policy` | Retriever | Up to 4 passages from this company's manual that scored at least 0.60 |
+
+There is no tool that writes the claim. The only status change is the confirm button, after the graph has finished.
 
 ## What each part does
 
@@ -41,7 +130,7 @@ EVAL_JUDGE=1 npm run eval
 
 4. **Tools and confirmation.** `apps/api/src/agent/tools.ts` exposes an allowlist. Read tools look up claims and policy. Write tools call `proposeAction` in `apps/api/src/governance/actions.ts`. That stores a pending action and does not change the claim. `POST /api/actions/:id/confirm` is the only path that updates status, and a denial requires a supervisor.
 
-5. **LangGraph workflow.** `apps/api/src/agent/graph.ts` is a LangGraph graph: a code planner, a code investigator, a policy retriever, an Ollama writer built with `createReactAgent` and `ChatOllama`, a code gate, a reflector that runs only when the writer disagrees, and a code eval step. The rules engine locks the action. The Ollama agent writes the explanation and may call a read tool only when a fact is missing. A person still confirms before the claim changes.
+5. **LangGraph workflow.** The picture above is `apps/api/src/agent/graph.ts`. The nodes run in order: planner, investigator, retriever, writer, gate, reflector only after a miss, then eval. The writer and the reflector are LangChain agents on `ChatOllama`. Everything else is code.
 
 6. **Tenant isolation.** Every query is filtered by the tenant on the session. A tool argument cannot switch tenants. A cross-tenant claim lookup is recorded as a denial.
 
